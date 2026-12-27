@@ -1,0 +1,139 @@
+name: Android Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish as Release, e.g. 1.1.9. Leave empty to build only.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check source token
+        run: |
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ${{ secrets.SRC_TOKEN }}' https://api.github.com/repos/mohamed-elhon/mg-gxremote)
+          echo "SRC_TOKEN can read the private repo: HTTP $CODE"
+          if [ "$CODE" != "200" ]; then
+            echo "::error::SRC_TOKEN cannot read mohamed-elhon/mg-gxremote (HTTP $CODE). Add a fine-grained token with this repository selected and Contents: Read-only as the repository secret SRC_TOKEN in mg-gxremote-build (Settings -> Secrets and variables -> Actions)."
+            exit 1
+          fi
+
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: mohamed-elhon/mg-gxremote
+          token: ${{ secrets.SRC_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.24.5'
+          cache: true
+
+      - name: Ensure Android wrapper files
+        working-directory: src/app
+        run: |
+          if [ ! -f android/gradle/wrapper/gradle-wrapper.jar ]; then
+            flutter create --platforms=android --org com.mg --project-name gxremote .
+            rm -f test/widget_test.dart
+          fi
+
+      - name: Generate launcher icons and native splash
+        working-directory: src/app
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 tool/make_icons.py
+
+      - name: Validate bundled assets
+        working-directory: src/app
+        run: |
+          python3 - <<'PY'
+          import gzip, json
+          from pathlib import Path
+          from PIL import Image
+
+          data = json.loads(gzip.decompress(Path('assets/channels.json.gz').read_bytes()).decode('utf-8'))
+          assert len(data.get('c', [])) > 1000, 'bundled channels are missing or corrupt'
+          img = Image.open('assets/images/icon.jpg')
+          img.load()
+          assert img.size[0] >= 256, 'icon.jpg is invalid'
+          PY
+
+      - name: Flutter pub get
+        working-directory: src/app
+        run: flutter pub get
+
+      - name: Analyze
+        working-directory: src/app
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Run tests
+        working-directory: src/app
+        run: flutter test
+
+      - name: Resolve version
+        id: ver
+        run: |
+          LINE=$(grep '^version:' src/app/pubspec.yaml | awk '{print $2}')
+          PUB_NAME="${LINE%%+*}"
+          PUB_CODE="${LINE##*+}"
+          if [ "$PUB_CODE" = "$LINE" ]; then PUB_CODE=1; fi
+          VERSION='${{ github.event.inputs.version }}'
+          if [ -z "$VERSION" ] && [ "${GITHUB_REF_TYPE}" = 'tag' ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [ -z "$VERSION" ]; then
+            VERSION="$PUB_NAME"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$PUB_CODE" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: $VERSION ($PUB_CODE)"
+
+      - name: Build release APKs
+        working-directory: src/app
+        run: |
+          VERSION='${{ steps.ver.outputs.version }}'
+          BUILD_NUMBER='${{ steps.ver.outputs.build_number }}'
+          flutter build apk --release --build-name="$VERSION" --build-number="$BUILD_NUMBER" --dart-define=APP_VERSION="$VERSION"
+          flutter build apk --release --split-per-abi --build-name="$VERSION" --build-number="$BUILD_NUMBER" --dart-define=APP_VERSION="$VERSION"
+          ls -lh build/app/outputs/flutter-apk/*.apk
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gxremote-release-apk
+          path: src/app/build/app/outputs/flutter-apk/*.apk
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.version != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: MG GX Remote v${{ steps.ver.outputs.version }}
+          body: |
+            MG GX Remote v${{ steps.ver.outputs.version }}
+            - APK موقّع لكل المعماريات (arm64-v8a / armeabi-v7a / x86_64) + APK عام (universal)
+            - التطبيق يقرأ التحديثات من هذا الريبو تلقائيًا
+          files: src/app/build/app/outputs/flutter-apk/*.apk
